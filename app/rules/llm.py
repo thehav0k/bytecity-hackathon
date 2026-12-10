@@ -1,32 +1,55 @@
 """Optional LLM fallback for rule texts the deterministic parser is not sure about.
 
-Only used when ANTHROPIC_API_KEY (or another Anthropic credential) is configured
-and RULE_MODE allows it. Never on the hot path for confident parses.
+Tries Anthropic first (when ANTHROPIC_API_KEY is configured), and falls back to
+Groq (when GROQ_API_KEY / groq_api_key is configured). Never on the hot path
+for confident parser results, and disabled when RULE_MODE=parser.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 
+import httpx
+
 from app.features import ALL_KEYWORDS
 
+log = logging.getLogger("nightwatch.llm")
+
 MODEL = os.getenv("RULE_MODEL", "claude-opus-5-5")
-TIMEOUT = float(os.getenv("RULE_LLM_TIMEOUT", "5.5"))
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 _client = None
+_groq_client = None
+
+
+def _anthropic_key() -> str:
+    return os.getenv("ANTHROPIC_API_KEY") or ""
+
+
+def _groq_key() -> str:
+    return os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key") or ""
 
 
 def available() -> bool:
-    return bool(os.getenv("ANTHROPIC_API_KEY")) and os.getenv("RULE_MODE", "hybrid") != "parser"
+    return (bool(_anthropic_key()) or bool(_groq_key())) and os.getenv("RULE_MODE", "hybrid") != "parser"
 
 
 def _get_client():
     global _client
     if _client is None:
         import anthropic
-        _client = anthropic.AsyncAnthropic(timeout=TIMEOUT, max_retries=0)
+        _client = anthropic.AsyncAnthropic(max_retries=0)
     return _client
+
+
+def _get_groq_client() -> httpx.AsyncClient:
+    global _groq_client
+    if _groq_client is None:
+        _groq_client = httpx.AsyncClient()
+    return _groq_client
 
 
 SYSTEM = """You translate one spoken bank fraud rule into an exact JSON rule. Output ONLY JSON:
@@ -74,25 +97,9 @@ def _valid(c) -> bool:
     return False
 
 
-async def compile_with_llm(text: str):
-    """Return compiled rule dict or None."""
-    import anthropic
-    try:
-        resp = await _get_client().messages.create(
-            model=MODEL,
-            max_tokens=4000,
-            output_config={"effort": "low"},
-            system=SYSTEM,
-            messages=[{"role": "user", "content": text}],
-        )
-    except anthropic.APIError:
-        return None
-    except Exception:
-        return None
-    if resp.stop_reason == "refusal":
-        return None
-    out = "".join(b.text for b in resp.content if b.type == "text")
-    m = re.search(r"\{.*\}", out, re.S)
+def _parse_rule_json(out: str) -> dict | None:
+    cleaned = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    m = re.search(r"\{.*\}", cleaned, re.S)
     if not m:
         return None
     try:
@@ -105,7 +112,84 @@ async def compile_with_llm(text: str):
     if then.get("reason") not in ("ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM",
                                   "CARD_TESTING", "DORMANT_REACTIVATION", "NONE"):
         return None
-    return {"when": c["when"],
-            "then": {"decision": then["decision"], "reason": then["reason"],
-                     "freeze": bool(then.get("freeze")) and then["decision"] == "DECLINE"},
-            "stop": bool(c.get("stop"))}
+    return {
+        "when": c["when"],
+        "then": {
+            "decision": then["decision"],
+            "reason": then["reason"],
+            "freeze": bool(then.get("freeze")) and then["decision"] == "DECLINE",
+        },
+        "stop": bool(c.get("stop")),
+    }
+
+
+async def compile_with_anthropic(text: str, timeout: float = 5.5) -> dict | None:
+    import anthropic
+    model = os.getenv("RULE_MODEL", MODEL)
+    try:
+        resp = await _get_client().messages.create(
+            model=model,
+            max_tokens=4000,
+            output_config={"effort": "low"},
+            system=SYSTEM,
+            messages=[{"role": "user", "content": text}],
+            timeout=timeout,
+        )
+    except anthropic.APIError as e:
+        log.warning("anthropic compilation error (%s)", type(e).__name__)
+        return None
+    except Exception as e:
+        log.warning("anthropic compilation error (%s)", type(e).__name__)
+        return None
+    if resp.stop_reason == "refusal":
+        return None
+    out = "".join(b.text for b in resp.content if b.type == "text")
+    return _parse_rule_json(out)
+
+
+async def compile_with_groq(text: str, timeout: float = 2.5) -> dict | None:
+    key = _groq_key()
+    if not key:
+        return None
+    model = os.getenv("GROQ_MODEL", GROQ_MODEL)
+    try:
+        resp = await _get_groq_client().post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": text},
+                ],
+                "temperature": 0,
+                "max_tokens": 1500,
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            log.warning("groq compilation status=%s", resp.status_code)
+            return None
+        data = resp.json()
+        out = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except Exception as e:
+        log.warning("groq compilation error (%s)", type(e).__name__)
+        return None
+    return _parse_rule_json(out)
+
+
+async def compile_with_llm(text: str) -> dict | None:
+    """Return compiled rule dict or None. Tries Anthropic first, then Groq fallback."""
+    has_anth = bool(_anthropic_key())
+    has_groq = bool(_groq_key())
+    if has_anth:
+        anth_timeout = float(os.getenv("RULE_LLM_TIMEOUT", "3.8" if has_groq else "5.5"))
+        res = await compile_with_anthropic(text, timeout=anth_timeout)
+        if res is not None:
+            return res
+        if has_groq:
+            log.warning("falling back to groq rule compiler")
+    if has_groq:
+        groq_timeout = float(os.getenv("GROQ_TIMEOUT", "2.5"))
+        return await compile_with_groq(text, timeout=groq_timeout)
+    return None
