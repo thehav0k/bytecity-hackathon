@@ -1,6 +1,6 @@
 # Night Watch – Implementation & Verification Checklist
 
-Verified against `.venv/bin/pytest -v` (**82 passed**) and `.venv/bin/python scripts/replay.py tests/fixtures/night0.json -v` (**7/7 deliveries match**).  
+Verified against `.venv/bin/pytest -v` (**90 passed**) and `.venv/bin/python scripts/replay.py tests/fixtures/night0.json -v` (**7/7 deliveries match**).  
 Items marked `[x]` are implemented **and** verified by automated tests or Night 0 replay. Items marked `[ ]` require manual execution/deployment or do not apply to the in-memory single-worker architecture.
 
 ---
@@ -38,7 +38,7 @@ Items marked `[x]` are implemented **and** verified by automated tests or Night 
 - [x] Ruleset metadata (`version`, `default.decision`, `default.reason`, rule `id`, `priority`, `enabled`, `text`) and compiled output (`when`, `then.decision`, `then.reason`, `then.freeze`, `stop`) (`app/rules/compiler.py`, `app/rules/parser.py`).
 - [x] Condition grammar: leaf, `all`, `any`, `not`, 5-level nesting, empty `all` (true), empty `any` (false), missing never raises, strict boolean result (`tests/test_adversarial.py::test_evaluator_empty_and_5level_nesting`).
 - [x] All 10 operators (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any`, `is_missing`) with strict JSON type checking and Unicode NFC case-insensitive substring matching (`tests/test_adversarial.py::test_validation_zero_bool_and_unicode_nfc_strict_types`).
-- [x] English conventions: exact numbers, string vs number types, booleans, null, list order, Bangla & case preservation, boundaries, nested grouping, negation, outcome-first/last, multi-sentence rules, no inferred/invented facts (`tests/test_parser.py` — 55 cases + `scripts/try_parse.py`).
+- [x] English conventions: exact numbers, string vs number types, booleans, null, list order, Bangla & case preservation, boundaries, nested grouping, negation, outcome-first/last, multi-sentence rules, no inferred/invented facts (`tests/test_parser.py` — 61 cases + `scripts/try_parse.py`).
 - [x] Optional LLM fallback wired in `app/rules/llm.py` (`RULE_MODEL`, `ANTHROPIC_API_KEY`); currently inactive without `.env` / `ANTHROPIC_API_KEY` (untested against live Anthropic API without key).
 - [x] Evaluation semantics: disabled rules skipped, `(priority, id)` code-point sorting, `stop`/`continue`, `default`, freeze only on final `DECLINE` when a matched `DECLINE` rule sets `freeze: true` (`tests/test_adversarial.py::test_priority_tiebreak_disabled_stop_continue_default_and_facts_filtering`).
 - [x] `RULES_UPDATE` & `422 COMPILATION_FAILED` semantics: sequence consumed, duplicate `422`, `SESSION_START` 422 yields default-only night, `RULES_UPDATE` 422 retains prior rules (`tests/test_adversarial.py::test_compilation_failure_422_semantics`).

@@ -592,3 +592,106 @@ async def test_validation_zero_bool_and_unicode_nfc_strict_types():
     assert b["decision"] == "HOLD"
     assert b["reason_codes"] == ["SOCIAL_ENGINEERING_SCAM"]
     await h.close()
+
+
+async def test_worst_case_runtime_chaos():
+    # Invalid SESSION_START must not create session
+    sid = "WC-" + uuid.uuid4().hex[:8]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://wc") as c:
+        bad_start = {
+            "session_id": sid, "seq": 1, "type": "SESSION_START",
+            "ts": ts_at(22, 0), "received_at": ts_at(22, 0),
+            "config": {
+                "night_start": ts_at(22, 0), "night_end": ts_at(4, 0, day=11),
+                "hold_capacity_per_hour": -1, "gap_timeout_ms": 200,
+                "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 10**13}],
+                "rules": {"version": "v1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+            },
+        }
+        r = await c.post("/decide", content=json.dumps(bad_start))
+        assert (r.status_code, r.json()) == (400, {"error": "INVALID_FIELD"})
+        r_unk = await c.post("/decide", content=json.dumps({"session_id": sid, "seq": 2, "type": "SESSION_END", "ts": ts_at(22, 1), "received_at": ts_at(22, 1)}))
+        assert (r_unk.status_code, r_unk.json()) == (400, {"error": "UNKNOWN_SESSION"})
+
+        good_start = json.loads(json.dumps(bad_start))
+        good_start["config"]["hold_capacity_per_hour"] = 1
+        good_start["config"]["extra_ignored"] = {"x": 1}
+        good_start["config"]["rules"]["rules"] = [
+            rule("R-1", "If the amount is at least 1000000000000 Taka, hold it for the analysts as mule activity and keep checking the rest.", prio=10),
+            rule("R-2", "If the amount is at least 2000000000000 Taka, decline it as an account takeover, freeze the account, and don't check any further rules.", prio=20),
+            rule("R-3", "If the memo is missing or null, hold it for the analysts as card testing and keep checking the rest.", prio=30),
+        ]
+        assert (await c.post("/decide", content=json.dumps(good_start))).status_code == 200
+
+        def tr(seq, amt, memo="", payee="X-1", rail="NPSB", m=1):
+            d = {"session_id": sid, "seq": seq, "type": "TRANSFER", "ts": ts_at(22, m), "received_at": ts_at(22, m),
+                 "customer": CUST1, "account_id": "A-1", "amount": amt, "rail": rail,
+                 "device_id": "D-1", "geo": "Dhaka",
+                 "counterparty": {"account_id": payee, "bank": "B", "name": "N", "first_seen": None}}
+            if memo is not None:
+                d["memo"] = memo
+            return d
+
+        async def send(ev, delay=0.0):
+            if delay:
+                await asyncio.sleep(delay)
+            res = await c.post("/decide", content=json.dumps(ev))
+            return res.status_code, res.json()
+
+        # 400 on seq=2 while seq=3 waits; valid seq=2 with empty memo "" unblocks seq=3
+        bad_s2 = tr(2, 100)
+        bad_s2.pop("rail")
+        res3, res_bad2, res_good2 = await asyncio.gather(
+            send(tr(3, 2 * 10**12, memo="")),
+            send(bad_s2, 0.03),
+            send(tr(2, 500, memo=""), 0.06),
+        )
+        assert res_bad2 == (400, {"error": "MISSING_FIELD"})
+        assert res_good2[0] == 200 and res_good2[1]["decision"] == "APPROVE"
+        assert res3[0] == 200 and res3[1]["decision"] == "DECLINE" and res3[1]["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
+
+        # FRAUD verdict on declined transfer seq=3 + future/non-money ref_seq safety
+        assert (await send({"session_id": sid, "seq": 4, "type": "ANALYST_VERDICT", "ts": ts_at(22, 2), "received_at": ts_at(22, 2), "ref_seq": 3, "verdict": "FRAUD"}))[0] == 200
+        assert (await send({"session_id": sid, "seq": 5, "type": "ANALYST_VERDICT", "ts": ts_at(22, 3), "received_at": ts_at(22, 3), "ref_seq": 99, "verdict": "FRAUD"}))[0] == 200
+        assert (await send({"session_id": sid, "seq": 6, "type": "ANALYST_VERDICT", "ts": ts_at(22, 4), "received_at": ts_at(22, 4), "ref_seq": 1, "verdict": "FRAUD"}))[0] == 200
+
+        # Consecutive gaps: seq=7 skipped, seq=9 arrives before seq=10 gap timeout
+        r8, r9, r10, r_late7 = await asyncio.gather(
+            send(tr(8, 100), 0.0),
+            send(tr(10, 100), 0.05),
+            send(tr(9, 100), 0.22),
+            send(tr(7, 100), 0.30),
+        )
+        assert r8[0] == 200 and r9[0] == 200 and r10[0] == 200
+        assert r_late7 == (409, {"error": "STALE_SEQ"})
+
+        # Invalid calendar date, non-+06:00 tz, bool seq, int success
+        for mut_ev in [
+            dict(tr(11, 100), counterparty={"account_id": "X-1", "bank": "B", "name": "N", "first_seen": "2026-02-30"}),
+            dict(tr(11, 100), ts="2026-12-10T22:05:00Z"),
+            dict(tr(11, 100), seq=True),
+            {"session_id": sid, "seq": 11, "type": "LOGIN", "ts": ts_at(22, 5), "received_at": ts_at(22, 5), "customer": CUST1, "device_id": "D-1", "geo": "Dhaka", "success": 1},
+        ]:
+            assert await send(mut_ev) == (400, {"error": "INVALID_FIELD"})
+
+        # Slow in-flight RULES_UPDATE + concurrent duplicate + mismatch + queued seqs
+        orig = __import__("app.session", fromlist=["compile_ruleset"]).compile_ruleset
+
+        async def slow(rs):
+            await asyncio.sleep(0.15)
+            return await orig(rs)
+
+        ru = {"session_id": sid, "seq": 11, "type": "RULES_UPDATE", "ts": ts_at(22, 6), "received_at": ts_at(22, 6),
+              "rules": {"version": "v2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []}}
+        ru_mis = dict(ru, rules={"version": "v3", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []})
+        with patch("app.session.compile_ruleset", side_effect=slow):
+            a_ru, a_dup, a_mis, a_12, a_13 = await asyncio.gather(
+                send(ru, 0.0),
+                send(dict(ru, received_at=ts_at(22, 9)), 0.02),
+                send(ru_mis, 0.03),
+                send(tr(12, 100), 0.04),
+                send(tr(13, 100), 0.05),
+            )
+        assert a_ru[0] == 200 and a_dup == a_ru
+        assert a_mis == (409, {"error": "PAYLOAD_MISMATCH"})
+        assert a_12[0] == 200 and a_13[0] == 200

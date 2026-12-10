@@ -52,8 +52,20 @@ EVN = (r"(?:an? )?(?:transfers?|mfs cash[- ]?outs?|cash[- ]?outs?|card payments?
 SEP = r"(?:\s*,\s*(?:or |and )?|\s+(?:or|and)\s+)"
 EVLIST_RE = re.compile(EVN + r"(?:" + SEP + EVN + r")+")
 
-ITEM = r"(?:the number |the string )?(?:«q\d+»|-?\d+|true|false|null)"
+ITEM = r"(?:the number |the string )?(?:«q\d+»|-?\d+(?![-–+])|true|false|null)"
 LIST_BODY = ITEM + r"(?:" + SEP + ITEM + r")*"
+ENUM_PAT = (
+    r"18\s*(?:-|to|–)\s*25|26\s*(?:-|to|–)\s*35|36\s*(?:-|to|–)\s*45|46\s*(?:-|to|–)\s*59|"
+    r"60\s*\+|60 or (?:more|older)|60 and (?:over|above|older)|"
+    r"npsb|beftn|rtgs|internal|online|point[- ]of[- ]sale|pos|in[- ]person|in[- ]store|"
+    r"students?|salaried|business(?:es)?|elderly|expat[- ]famil(?:y|ies)|general|"
+    r"fraud|legit(?:imate)?|"
+    r"mfs cash[- ]?outs?|cash[- ]?outs?|card payments?|bill payments?|salary credits?|"
+    r"incoming remittances?|remittances?|password resets?|sim swaps?|device changes?|"
+    r"beneficiary adds?|log[- ]?ins?|transfers?|analyst verdicts?"
+)
+ENUM_ITEM = r"\b(?:" + ENUM_PAT + r")(?=\s|$|[,.])"
+ENUM_LIST_BODY = ENUM_ITEM + r"(?:" + SEP + ENUM_ITEM + r")*"
 EMPTY_VALUES = r"an empty list(?: of values)?(?:,? which is (?:never|always) true)?"
 
 
@@ -77,7 +89,20 @@ def _value(tok: str, ctx: Ctx):
 
 
 def _list_values(body: str, ctx: Ctx) -> list:
-    return [_value(x, ctx) for x in re.findall(ITEM, body)]
+    if re.fullmatch(LIST_BODY, body):
+        return [_value(x, ctx) for x in re.findall(ITEM, body)]
+    out = []
+    for tok in re.findall(ENUM_ITEM, body):
+        mapped = None
+        for tbl in (RAILS, ENTRY, SEGMENTS, AGES, VERDICTS, TYPE_WORDS):
+            for pat, val in tbl:
+                if re.fullmatch(pat, tok.replace("or more", "_ormore").replace("or older", "_orolder")):
+                    mapped = val
+                    break
+            if mapped is not None:
+                break
+        out.append(mapped if mapped is not None else tok)
+    return out
 
 
 def _expand(text: str, ctx: Ctx) -> str:
@@ -167,12 +192,13 @@ def _protect(s: str, ctx: Ctx) -> str:
                " containsanyofic ", s)
     s = re.sub(r"(?<=containsanyofic )(" + EMPTY_VALUES + "|" + LIST_BODY + ")",
                lambda m: _store_list(ctx, m.group(1)), s)
-    s = re.sub(r"(\b(?:one|none) of(?: these| the following| the values| these values)?\s*:?\s*)(" + EMPTY_VALUES + "|" + LIST_BODY + ")",
+    s = re.sub(r"(\b(?:(?:is|are|was|were)\s+not\s+one|(?:one|none))\s+of(?: these| the following| the values| these values)?\s*:?\s*)(" + EMPTY_VALUES + "|" + ENUM_LIST_BODY + "|" + LIST_BODY + ")",
                lambda m: m.group(1).replace(":", " ") + _store_list(ctx, m.group(2)), s)
-    s = re.sub(r",?\s*\b(?:not counting|excluding|without counting) (?:this|the current)(?: one| transfer| payment| event| cash[- ]?out)?\b\s*,?", " exclthisone ", s)
-    s = re.sub(r",?\s*\b(?:this|the current) (?:one|transfer|payment|event|cash[- ]?out) (?:does not|doesn'?t) count\b\s*,?", " exclthisone ", s)
-    s = re.sub(r",?\s*\b(?:counting|including) (?:this|the current)(?: one| transfer| payment| event| cash[- ]?out)?(?: too| as well)?\b\s*,?", " inclthisone ", s)
-    s = re.sub(r",?\s*\b(?:this|the current) (?:one|transfer|payment|event|cash[- ]?out) (?:included|counts too|also counts)\b\s*,?", " inclthisone ", s)
+    s = re.sub(r",?\s*\bcounted on a (?:dhaka )?calendar(?: in dhaka)?\b\s*,?", " caldhaka ", s)
+    s = re.sub(r",?\s*(?:and\s+)?\b(?:not counting|excluding|without counting) (?:this|the current)(?: one| transfer| payment| event| cash[- ]?out)?\b\s*,?", " exclthisone ", s)
+    s = re.sub(r",?\s*(?:and\s+)?\b(?:this|the current) (?:one|transfer|payment|event|cash[- ]?out) (?:does not|doesn'?t) count\b\s*,?", " exclthisone ", s)
+    s = re.sub(r",?\s*(?:and\s+)?\b(?:counting|including) (?:this|the current)(?: one| transfer| payment| event| cash[- ]?out)?(?: too| as well)?\b\s*,?", " inclthisone ", s)
+    s = re.sub(r",?\s*(?:and\s+)?\b(?:this|the current) (?:one|transfer|payment|event|cash[- ]?out) (?:included|counts too|also counts)(?: if it qualifies)?\b\s*,?", " inclthisone ", s)
     s = EVLIST_RE.sub(lambda m: _store(ctx.evlists, m.group(0), "e"), s)
     s = re.sub(r"\bor (more|less|fewer|greater|null|older|younger|over|above|earlier)\b", r"_or\1", s)
     s = re.sub(r"\bboth ends\b", "bothends", s)
@@ -466,7 +492,7 @@ def _key_in(s: str):
     return None
 
 
-def _match_feature(s: str, window, incl, filt_amount):
+def _match_feature(s: str, window, incl, filt_amount, filt_new_payee=False):
     types = _types_in(s)
     since = _has(r"minutes? (?:ago|since|have passed|had passed|has passed|elapsed)|how (?:long|many minutes) (?:ago|since)|minutes? (?:after|from)|since (?:the|their|this|his|her) ", s)
     last = _has(r"\b(?:last|latest|most recent|previous|prior)\b", s) and _has(r"memo|note\b|\bmethod|how .* reset|\bway\b|(?:done|reset|made|carried out) (?:by|via|through|using|with)|new device|device (?:it|they|the account) (?:was )?moved to|device .* changed to|moved to", s) and not since
@@ -489,7 +515,7 @@ def _match_feature(s: str, window, incl, filt_amount):
 
     failed = _has(r"fail|unsuccessful|did ?n[o']t (?:succeed|work)|wrong password", s)
     success = (not failed) and _has(r"\bsuccessful(?:ly)?\b|\bsucceeded\b|\bworked\b", s)
-    new_payee = _has(r"never (?:paid|sent)|new payees?|not paid before|first time", s)
+    new_payee = filt_new_payee or _has(r"never (?:paid|sent)|new payees?|not paid before|first time", s)
 
     field = None
     if kind == "distinct":
@@ -626,9 +652,10 @@ def parse_leaf(text: str, ctx: Ctx, problems: list):
 
     cmps = _find_comparators(s, ctx)
     filt_amount = None
+    filt_new_payee = False
     if len(cmps) > 1:
-        for c in cmps:
-            pre = s[max(0, c[0] - 32):c[0]]
+        for c in list(cmps):
+            pre = s[max(0, c[0] - 40):c[0]]
             if c[3] in (10000, 100) and _has(r"(?:\b(?:of|worth|each|amounting to|for|amounts?)|(?:whose|with(?: an?)?) amounts?(?: is| of)?)\s*$", pre + " "):
                 if c[3] == 10000 and c[2] == "gte":
                     filt_amount = "big"
@@ -636,6 +663,11 @@ def parse_leaf(text: str, ctx: Ctx, problems: list):
                     filt_amount = "small"
                 else:
                     continue
+                cmps = [x for x in cmps if x is not c]
+                s = s[:c[0]] + " " + s[c[1]:]
+                break
+            if c[2] == "is_missing" and _has(r"first[_ ]seen|first paid", pre):
+                filt_new_payee = True
                 cmps = [x for x in cmps if x is not c]
                 s = s[:c[0]] + " " + s[c[1]:]
                 break
@@ -648,7 +680,7 @@ def parse_leaf(text: str, ctx: Ctx, problems: list):
             problems.append(f"several comparators in leaf: {raw}")
     rest = re.sub(r"\s+", " ", rest).strip()
 
-    fact = identify_fact(rest, s, op, val, window, incl, filt_amount, problems)
+    fact = identify_fact(rest, s, op, val, window, incl, filt_amount, filt_new_payee, problems)
     if isinstance(fact, dict):
         return fact
     if fact is None:
@@ -679,7 +711,7 @@ def _implicit_negation(fact, s):
     return False
 
 
-def identify_fact(rest, full, op, val, window, incl, filt_amount, problems):
+def identify_fact(rest, full, op, val, window, incl, filt_amount, filt_new_payee, problems):
     s = rest
     # --- counterparty built-ins
     if _has(r"confirmed|fraudster", s):
@@ -705,7 +737,7 @@ def identify_fact(rest, full, op, val, window, incl, filt_amount, problems):
     # --- features (window or history language)
     hist_words = _has(r"minutes? (?:ago|since)|\blast\b|\blatest\b|most recent|\bprevious\b|\bdifferent\b|\bdistinct\b|\bnumber of\b|how many|\btimes\b|\btotal\b|\bsum\b|\blargest\b|\bbiggest\b|\bhighest\b|\bmaximum\b|already|earlier|«w»|has (?:been )?(?:made|sent)|swapped|was swapped|reset|changed (?:their|the) device|moved .* device", s)
     if window is not None or hist_words:
-        name, why = _match_feature(full if window is None else s, window, incl, filt_amount)
+        name, why = _match_feature(full if window is None else s, window, incl, filt_amount, filt_new_payee)
         if name:
             if why:
                 problems.append(why)
