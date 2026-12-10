@@ -15,7 +15,7 @@ A single-process FastAPI service implementing the Night Watch API contract (`GET
 ## Rule Compiler
 
 1. **Deterministic parser first**: Normalizes typography/quotes, protects quoted strings and inline value/event lists, extracts the outcome (`decision`, `reason`, `freeze`, `stop`), parses nested spoken grouping (`both ... and`, `either ... or`, `all of these`, `any one of these`, `it is not the case that ...`, `on top of ...`), and resolves every leaf against the Keyword Table.
-2. **Optional LLM fallback**: When `ANTHROPIC_API_KEY` is configured and `RULE_MODE != "parser"`, low-confidence rules fall back to Anthropic (`RULE_MODEL`, `RULE_LLM_TIMEOUT=5.5s`). Unknown/unsupported concepts map to `unknown.<name>`, which evaluates as missing (`null`) per spec.
+2. **Optional LLM fallback**: When `ANTHROPIC_API_KEY` or `GROQ_API_KEY` is configured and `RULE_MODE != "parser"`, low-confidence rules try Anthropic (`RULE_MODEL`, e.g. `claude-haiku-5-5`) first and automatically fall back to Groq (`GROQ_MODEL`, default `qwen/qwen3.8-27b`) on error/timeout. Unknown/unsupported concepts map to `unknown.<name>`, which evaluates as missing (`null`) per spec.
 3. **Rule evaluation & updates**: Enabled rules are sorted by `(priority, id)`. Successful `RULES_UPDATE` replaces the ruleset while keeping full night history; failed compilation (`422 COMPILATION_FAILED`) consumes `seq`, keeps `default`-only on `SESSION_START`, or retains the previous ruleset on `RULES_UPDATE`.
 
 ## Feature Engine

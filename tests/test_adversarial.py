@@ -695,3 +695,60 @@ async def test_worst_case_runtime_chaos():
         assert a_ru[0] == 200 and a_dup == a_ru
         assert a_mis == (409, {"error": "PAYLOAD_MISMATCH"})
         assert a_12[0] == 200 and a_13[0] == 200
+
+
+async def test_llm_anthropic_then_groq_fallback(monkeypatch):
+    from app.rules import compiler, llm
+
+    sample_rule = {"when": {"fact": "unknown.risk_score", "op": "gte", "value": 80},
+                   "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+                   "stop": False}
+
+    monkeypatch.setenv("RULE_MODE", "hybrid")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-anth")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
+    assert llm.available() is True
+
+    # 1) Anthropic succeeds -> Groq is not called
+    groq_called = []
+
+    async def anth_ok(text, timeout=5.5):
+        return dict(sample_rule)
+
+    async def groq_spy(text, timeout=2.5):
+        groq_called.append(text)
+        return dict(sample_rule)
+
+    monkeypatch.setattr(llm, "compile_with_anthropic", anth_ok)
+    monkeypatch.setattr(llm, "compile_with_groq", groq_spy)
+    compiler._cache.clear()
+    out1 = await compiler.compile_text("If the customer's risk score is 80 or more, decline it as an account takeover and keep checking the rest.")
+    assert out1["source"] == "llm" and out1["when"] == sample_rule["when"]
+    assert groq_called == []
+
+    # 2) Anthropic fails -> falls back to Groq (including lowercase groq_api_key support + <think> stripping)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("groq_api_key", "dummy-groq-lower")
+
+    async def anth_fail(text, timeout=5.5):
+        return None
+
+    async def groq_ok(text, timeout=2.5):
+        groq_called.append(text)
+        return llm._parse_rule_json("<think>reasoning</think>\n" + json.dumps(sample_rule))
+
+    monkeypatch.setattr(llm, "compile_with_anthropic", anth_fail)
+    monkeypatch.setattr(llm, "compile_with_groq", groq_ok)
+    compiler._cache.clear()
+    out2 = await compiler.compile_text("If the customer's custom risk score is 80 or more, decline it as an account takeover and keep checking the rest.")
+    assert out2["source"] == "llm" and out2["when"] == sample_rule["when"]
+    assert len(groq_called) == 1
+
+    # 3) Both fail -> compile_text falls back gracefully to parser without raising
+    async def groq_fail(text, timeout=2.5):
+        return None
+
+    monkeypatch.setattr(llm, "compile_with_groq", groq_fail)
+    compiler._cache.clear()
+    out3 = await compiler.compile_text("If the customer's weird score is 80 or more, decline it as an account takeover and keep checking the rest.")
+    assert out3["source"] == "parser" and out3["when"]["fact"].startswith("unknown.")
