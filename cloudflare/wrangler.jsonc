@@ -1,0 +1,28 @@
+{
+  "name": "nightwatch",
+  "main": "src/entry.py",
+  "compatibility_date": "2026-05-16",
+  "compatibility_flags": ["python_workers"],
+  "workers_dev": true,
+  "vars": {
+    "RULE_MODE": "hybrid",
+    "RULE_MODEL": "claude-haiku-5-5",
+    "GROQ_MODEL": "qwen/qwen3.8-27b",
+    "REASON_MODE": "all",
+    "DECISION_MODE": "severity"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NIGHTWATCH_SESSION",
+        "class_name": "NightWatchSession"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NightWatchSession"]
+    }
+  ]
+}

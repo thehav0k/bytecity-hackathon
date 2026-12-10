@@ -1,7 +1,7 @@
 # Night Watch — Real-Time Fraud Rule Engine
 
 Byte City AI Hackathon (Mission 01 — RUET CSE Fest 2K27).  
-A single-process FastAPI service implementing the Night Watch API contract (`GET /health`, `POST /decide`), out-of-order event sequencing, spoken-English fraud rule compilation, historical feature computation, and banking ledger mechanics.
+A deterministic + LLM-hybrid real-time fraud rule engine implementing the Night Watch API contract (`GET /health`, `POST /decide`), out-of-order event sequencing, spoken-English fraud rule compilation, historical feature computation, and banking ledger mechanics. Supports both **Cloudflare Python Workers + SQLite Durable Objects** (`cloudflare/`) and **single-process FastAPI** (`app/main.py`).
 
 ---
 
@@ -24,15 +24,17 @@ POST /decide
 
 ### Module Map
 - **[app/main.py](app/main.py)**: FastAPI endpoints (`GET /health`, `POST /decide`), `SESSION_START` lock coordination, and background idle-session cleanup (`_janitor`).
+- **[cloudflare/src/entry.py](cloudflare/src/entry.py)**: Cloudflare Python Worker (`Default` edge validator/router) + `NightWatchSession` SQLite-backed Durable Object for persistent per-session isolation.
+- **[cloudflare/sync_app.py](cloudflare/sync_app.py)**: Mirrors pure-Python engine modules from `app/` into `cloudflare/src/app/` (verified by `tests/test_cloudflare_sync.py`).
 - **[app/validate.py](app/validate.py)**: Request envelope, field types, enums, `+06:00` timestamps, and `config.accounts` membership checks.
-- **[app/session.py](app/session.py)**: Per-session sequencer (`next_seq`, out-of-order buffer, `gap_timeout_ms` abandonment, idempotent cache) and the 7-step decision pipeline.
+- **[app/session.py](app/session.py)**: Per-session sequencer (`next_seq`, out-of-order buffer, `gap_timeout_ms` abandonment, idempotent cache), snapshot/restore hooks, and the 7-step decision pipeline.
 - **[app/features.py](app/features.py)**: Dotted `event.*` accessors, all 8 built-in facts, and all 49 Keyword Table (`f.*`) historical features computed in `seq` order using `ts`.
 - **[app/rules/parser.py](app/rules/parser.py)**: Deterministic English-to-JSON rule compiler covering §1.7 conventions and §2 keywords.
-- **[app/rules/llm.py](app/rules/llm.py)** & **[app/rules/compiler.py](app/rules/compiler.py)**: SHA-256 compilation cache, parallel ruleset compilation, and optional `Anthropic → Groq` fallback.
+- **[app/rules/llm.py](app/rules/llm.py)** & **[app/rules/compiler.py](app/rules/compiler.py)**: SHA-256 compilation cache, parallel ruleset compilation, and optional `Anthropic → Groq` fallback (uses `workers.fetch` on Cloudflare Workers, `anthropic`/`httpx` on CPython).
 - **[app/rules/evaluator.py](app/rules/evaluator.py)**: Strict-type evaluator (`all`, `any`, `not`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any`, `is_missing`, Unicode NFC lowercase substring matching).
 
 ### Documentation Index
-- **[RUNBOOK.md](RUNBOOK.md)**: Operations, Render deployment/keep-alive, incident playbooks, and rollback steps.
+- **[RUNBOOK.md](RUNBOOK.md)**: Operations, Cloudflare Workers / Render deployment, incident playbooks, and rollback steps.
 - **[IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md)**: Verified specification & adversarial test checklist.
 - **[PLAN.md](PLAN.md)**: Original hackathon architecture and implementation plan.
 
@@ -62,6 +64,18 @@ Use [`run.sh`](run.sh) (always enforces `--workers 1` so in-memory session state
 ./run.sh docker
 ```
 
+### 4. Deploy on Cloudflare Workers + Durable Objects
+Uses pure-Python stdlib (`dependencies = []` in [`cloudflare/pyproject.toml`](cloudflare/pyproject.toml)) with per-session SQLite Durable Objects (`NightWatchSession` in [`cloudflare/wrangler.jsonc`](cloudflare/wrangler.jsonc)):
+
+```bash
+.venv/bin/python cloudflare/sync_app.py
+cd cloudflare
+uvx --from workers-py pywrangler dev      # local workerd test server
+uvx --from workers-py pywrangler deploy   # deploy Worker + DO migration
+npx wrangler secret put GROQ_API_KEY      # optional fallback secret
+npx wrangler secret put ANTHROPIC_API_KEY # optional primary secret
+```
+
 ---
 
 ## Configuration Reference
@@ -87,7 +101,7 @@ Use [`run.sh`](run.sh) (always enforces `--workers 1` so in-memory session state
 
 | Command | Purpose |
 |---|---|
-| `./run.sh test` | Runs full pytest suite (91 tests) + official Night 0 replay |
+| `./run.sh test` | Runs full pytest suite (93 tests) + official Night 0 replay |
 | `./run.sh replay [URL]` | Replays [`tests/fixtures/night0.json`](tests/fixtures/night0.json) (in-process or against deployed `URL`) |
 | `./run.sh verify [URL]` | Runs 51-case functional & response-time suite via [`scripts/verify_live.py`](scripts/verify_live.py) |
 | `./run.sh sim [URL]` | Runs 48-hour continuous simulation (2,881+ events) via [`scripts/simulate_48h.py`](scripts/simulate_48h.py) |
@@ -113,6 +127,7 @@ curl -s -X POST http://localhost:8000/decide \
 
 ## Known Limitations
 
-- **Single-process in-memory state**: Sessions, balances, holds, and history live in process memory (`SESSIONS` dict) with a 6-hour idle janitor (`SESSION_TTL_S`). Must run with `--workers 1` and a single replica; a container restart clears active sessions.
+- **Local Uvicorn single-process state vs Cloudflare Durable Objects**: Under `uvicorn --workers 1`, sessions live in process memory (`SESSIONS` dict) with a 6-hour idle janitor (`SESSION_TTL_S`). Under Cloudflare Workers, each `session_id` runs inside its own SQLite-backed Durable Object (`NightWatchSession`), persisting state and idempotency cache across DO restarts.
 - **LLM fallback optionality**: Without `ANTHROPIC_API_KEY` or `GROQ_API_KEY`, compilation runs purely via the deterministic English parser (`RULE_MODE=parser` mode).
+- **Cloudflare Workers Free limits**: Free plan enforces `10 ms` active CPU time per request (network I/O wait and `asyncio.sleep` gap waits are excluded). Verified passing 51/51 live checks and 200 sequential 15-rule events without hitting `1102` limits.
 - **Feature scan complexity**: Historical features scan the session's `seq`-ordered event list linearly; verified fast (`< 3s` for 300+ events and `< 1.5s` for 48h 2,881-minute simulation), though tens of thousands of events per single session would benefit from per-key indexes.

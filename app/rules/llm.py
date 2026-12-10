@@ -6,12 +6,12 @@ for confident parser results, and disabled when RULE_MODE=parser.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
-
-import httpx
+import sys
 
 from app.features import ALL_KEYWORDS
 
@@ -45,11 +45,37 @@ def _get_client():
     return _client
 
 
-def _get_groq_client() -> httpx.AsyncClient:
+def _get_groq_client():
     global _groq_client
     if _groq_client is None:
+        import httpx
         _groq_client = httpx.AsyncClient()
     return _groq_client
+
+
+def _cf_fetch():
+    if "workers" not in sys.modules:
+        return None
+    from workers import fetch
+    return fetch
+
+
+async def _cf_post_json(url: str, headers: dict, payload: dict, timeout: float, label: str) -> dict | None:
+    """POST JSON via Cloudflare Workers fetch without external HTTP packages."""
+    cf = _cf_fetch()
+    assert cf is not None
+    try:
+        resp = await asyncio.wait_for(
+            cf(url, method="POST", headers=headers, body=json.dumps(payload)),
+            timeout=timeout,
+        )
+        if resp.status != 200:
+            log.warning("%s compilation status=%s", label, resp.status)
+            return None
+        return json.loads(await resp.text())
+    except Exception as e:
+        log.warning("%s compilation error (%s)", label, type(e).__name__)
+        return None
 
 
 SYSTEM = """You translate one spoken bank fraud rule into an exact JSON rule. Output ONLY JSON:
@@ -124,8 +150,30 @@ def _parse_rule_json(out: str) -> dict | None:
 
 
 async def compile_with_anthropic(text: str, timeout: float = 5.5) -> dict | None:
-    import anthropic
     model = os.getenv("RULE_MODEL", MODEL)
+    if _cf_fetch() is not None:
+        key = _anthropic_key()
+        if not key:
+            return None
+        data = await _cf_post_json(
+            "https://api.anthropic.com/v1/messages",
+            {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            {
+                "model": model,
+                "max_tokens": 4000,
+                "output_config": {"effort": "low"},
+                "system": SYSTEM,
+                "messages": [{"role": "user", "content": text}],
+            },
+            timeout,
+            "anthropic",
+        )
+        if not data or data.get("stop_reason") == "refusal":
+            return None
+        out = "".join(b.get("text", "") for b in (data.get("content") or []) if b.get("type") == "text")
+        return _parse_rule_json(out)
+
+    import anthropic
     try:
         resp = await _get_client().messages.create(
             model=model,
@@ -152,6 +200,24 @@ async def compile_with_groq(text: str, timeout: float = 2.5) -> dict | None:
     if not key:
         return None
     model = os.getenv("GROQ_MODEL", GROQ_MODEL)
+    if _cf_fetch() is not None:
+        data = await _cf_post_json(
+            GROQ_URL,
+            {"Authorization": f"Bearer {key}", "content-type": "application/json"},
+            {
+                "model": model,
+                "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}],
+                "temperature": 0,
+                "max_tokens": 1500,
+            },
+            timeout,
+            "groq",
+        )
+        if not data:
+            return None
+        out = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return _parse_rule_json(out)
+
     try:
         resp = await _get_groq_client().post(
             GROQ_URL,

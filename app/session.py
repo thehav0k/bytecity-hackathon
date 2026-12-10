@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 import json
 import logging
 import os
@@ -43,7 +44,7 @@ class FactCtx:
 
 
 class Session:
-    def __init__(self, ev: dict):
+    def __init__(self, ev: dict, on_commit=None, on_gap=None):
         cfg = ev["config"]
         self.id = ev["session_id"]
         self.capacity = cfg["hold_capacity_per_hour"]
@@ -64,6 +65,57 @@ class Session:
         self.lock = asyncio.Lock()
         self.timer: asyncio.Task | None = None
         self.last_activity = time.monotonic()
+        self._on_commit = on_commit
+        self._on_gap = on_gap
+
+    def snapshot(self) -> dict:
+        """Serialize mutable ledger and ruleset state for durable persistence."""
+        return {
+            "id": self.id,
+            "capacity": self.capacity,
+            "gap": self.gap,
+            "accounts": self.accounts,
+            "available": self.available,
+            "frozen": sorted(self.frozen),
+            "holds": {str(k): v for k, v in self.holds.items()},
+            "hold_counts": [[d.isoformat(), h, c] for (d, h), c in self.hold_counts.items()],
+            "confirmed_fraud": sorted(self.confirmed_fraud),
+            "ruleset": self.ruleset,
+            "given_up": sorted(self.given_up),
+            "next_seq": self.next_seq,
+        }
+
+    @classmethod
+    def restore(cls, meta: dict, log_rows: list[tuple[int, dict, int, dict, str]],
+                on_commit=None, on_gap=None) -> "Session":
+        """Reconstruct a Session from persisted meta and ordered log rows."""
+        self = cls.__new__(cls)
+        self.id = meta["id"]
+        self.capacity = meta["capacity"]
+        self.gap = meta["gap"]
+        self.accounts = meta["accounts"]
+        self.available = meta["available"]
+        self.frozen = set(meta.get("frozen", []))
+        self.holds = {int(k): v for k, v in meta.get("holds", {}).items()}
+        self.hold_counts = {(date.fromisoformat(d), h): c for d, h, c in meta.get("hold_counts", [])}
+        self.confirmed_fraud = set(meta.get("confirmed_fraud", []))
+        self.ruleset = meta["ruleset"]
+        self.given_up = set(meta.get("given_up", []))
+        self.next_seq = meta["next_seq"]
+        self.history = []
+        self.events = {}
+        self.responses = {}
+        for seq, ev, st, body, fp in log_rows:
+            self.history.append((ev, parse_ts(ev["ts"])))
+            self.events[seq] = ev
+            self.responses[seq] = (st, body, fp)
+        self.pending = {}
+        self.lock = asyncio.Lock()
+        self.timer = None
+        self.last_activity = time.monotonic()
+        self._on_commit = on_commit
+        self._on_gap = on_gap
+        return self
 
     # ------------------------------------------------------------ sequencer
     async def handle(self, ev: dict):
@@ -96,6 +148,8 @@ class Session:
                         self.given_up.add(x)
                 while self.next_seq < s and self.next_seq not in self.pending:
                     self.next_seq += 1
+                if self._on_gap:
+                    self._on_gap(self)
             await self.drain()
             return await asyncio.shield(fut)
 
@@ -112,6 +166,8 @@ class Session:
                 self.responses[s] = (st, body, fp)
                 del self.pending[s]
                 self.next_seq += 1
+                if self._on_commit:
+                    self._on_commit(self, s, ev, st, body, fp)
                 if not fut.done():
                     fut.set_result((st, body))
 
@@ -143,6 +199,8 @@ class Session:
                     for x in range(self.next_seq, lo):
                         self.given_up.add(x)
                     self.next_seq = lo
+                    if self._on_gap:
+                        self._on_gap(self)
             await self.drain()
 
     # ------------------------------------------------------------ processing
@@ -157,6 +215,8 @@ class Session:
         self._record(ev)
         self.responses[s] = (st, body, fp)
         self.next_seq = s + 1
+        if self._on_commit:
+            self._on_commit(self, s, ev, st, body, fp)
         return st, body
 
     def _record(self, ev):
