@@ -116,6 +116,18 @@ CASES = [
      L("event.verdict", "eq", "FRAUD"), "DECLINE", "MULE_ACTIVITY", False, False),
     ("If the earlier event seq the verdict is about is less than 5, hold it for the analysts as mule activity and keep checking the rest.",
      L("event.ref_seq", "lt", 5), "HOLD", "MULE_ACTIVITY", False, False),
+    ("If the rail is one of NPSB, RTGS or BEFTN, hold it for the analysts as mule activity and keep checking the rest.",
+     L("event.rail", "in", ["NPSB", "RTGS", "BEFTN"]), "HOLD", "MULE_ACTIVITY", False, False),
+    ("If the customer's segment is none of these: elderly, approve it with no fraud reason and keep checking the rest.",
+     L("event.customer.segment", "not_in", ["ELDERLY"]), "APPROVE", "NONE", False, False),
+    ("If the customer's age band is one of 18-25, 26-35, hold it for the analysts as card testing and keep checking the rest.",
+     L("event.customer.age_band", "in", ["18-25", "26-35"]), "HOLD", "CARD_TESTING", False, False),
+    ("If the sum of earlier transfers of the same account whose payee's first seen date is missing or null in the 90 minutes before this one is 50000 Taka or more, decline it as mule activity and keep checking the rest.",
+     L("f.out_new_sum_90m", "gte", 50000), "DECLINE", "MULE_ACTIVITY", False, False),
+    ("If the number of different sending accounts among the earlier transfers of the same payee in the 60 minutes before this one, and the current event also counts if it qualifies, is 3 or more, decline it as mule activity and keep checking the rest.",
+     L("f.senders_to_cp_60m", "gte", 3), "DECLINE", "MULE_ACTIVITY", False, False),
+    ("If how many days ago, counted on a calendar in Dhaka, the customer first paid this payee is 0 or more, approve it with no fraud reason and keep checking the rest.",
+     L("counterparty.first_seen_days", "gte", 0), "APPROVE", "NONE", False, False),
 ]
 
 
